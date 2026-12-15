@@ -176,7 +176,7 @@ void BassFixXLProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     bend = 0; lastMidiTime = 1.0e9; lastMidiPitch = 0;
     heldPitch = smoothPitch = 0; silentTime = 1.0;
     lastNotePitch = noteAge = 0;
-    refValid = false; refDb = 0; levelSm = quickSm = 0;
+    refValid = false; refDb = 0; refTime = 0; levelSm = quickSm = 0;
     wasLearning = false;
 
     ring.assign (2048, Ctrl());
@@ -184,8 +184,7 @@ void BassFixXLProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     cur = Ctrl();
     controlCounter = 0;
 
-    outSm = juce::Decibels::decibelsToGain (pf ("out"));
-    mixSm = pf ("mix") * 0.01f;
+    glidesFresh = true;
     autoDry = autoWet = 1e-9; autoGainSm = 1.0;
 
     lastLookahead = pf ("lookahead") > 0.5f;
@@ -351,8 +350,19 @@ void BassFixXLProcessor::control (int numSamples)
         {
             if (noteAge > 0.03)
             {
-                if (! refValid) { refDb = ratioDb; refValid = true; }
-                else refDb += (1.0 - std::exp (-dt / 4.0)) * (ratioDb - refDb);
+                // The reference starts as a plain average of everything heard so far, and becomes a
+                // 4 s moving average once it has 4 s of material. The first moments of a note count
+                // little, because the measurement is still settling then: taking the reference from
+                // them made Level cut far too much for the first ~10 s of playback or of a render.
+                double a = 1.0 - std::exp (-dt / 4.0);
+                if (refTime < 4.0)
+                {
+                    const double w = 0.001 + bxl::smooth01 ((noteAge - 0.03) / 0.09);
+                    refTime += w * dt;
+                    a = w * dt / refTime;
+                }
+                refDb += a * (ratioDb - refDb);
+                refValid = true;
             }
             corr = refValid && noteAge > 0.015 ? refDb - ratioDb : 0.0;
         }
@@ -410,7 +420,7 @@ void BassFixXLProcessor::control (int numSamples)
     ringW = (ringW + 1) % rs;
 
     if (cur.f0 > 0) fSm = cur.f0;
-    const double q = pf ("focus");
+    const double q = std::exp (focusGl.next (std::log ((double) pf ("focus")), 1.0 - std::exp (-dt / 0.012)));
     for (auto& c : ch) c.eq.setBell (sr, fSm, q, cur.bellDb);
     harmBand1.setBand (sr, fSm, 2.5);
     harmBand2.setBand (sr, fSm, 2.5);
@@ -459,8 +469,18 @@ void BassFixXLProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
     }
 
     const int wave = (int) pf ("subWave");
+    const float  outTarget  = juce::Decibels::decibelsToGain (pf ("out"));
+    const float  mixTarget  = pf ("mix") * 0.01f;
+    const double toneTarget = pf ("hTone") * 0.01;
+    if (glidesFresh)
+    {
+        glidesFresh = false;
+        outGl.snap (outTarget); mixGl.snap (mixTarget); toneGl.snap (toneTarget);
+        focusGl.snap (std::log ((double) pf ("focus")));
+    }
+    const double glideA = 1.0 - std::exp (-1.0 / (0.012 * sr));
     double hw[4];
-    bxl::harmonicWeights (pf ("hTone") * 0.01, hw);
+    bxl::harmonicWeights (toneGl.v, hw);
     const double ampA  = 1.0 - std::exp (-1.0 / (0.004 * sr));
     const double envAt = 1.0 - std::exp (-1.0 / (0.001 * sr));
     const double envRl = 1.0 - std::exp (-1.0 / (0.030 * sr));
@@ -511,6 +531,8 @@ void BassFixXLProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
         harmAmtSm += ampA * (cur.harmAmt - harmAmtSm);
 
         double gen = 0;
+
+        if (! toneGl.settled (toneTarget)) bxl::harmonicWeights (toneGl.next (toneTarget, glideA), hw);
 
         // harmonics: exact 2nd-5th harmonics of the real fundamental (phase-locked)
         {
@@ -571,9 +593,6 @@ void BassFixXLProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
     }
     const bool autoGain = pf ("autoGain") > 0.5f;
     const bool delta = pf ("delta") > 0.5f;
-    const float outTarget = juce::Decibels::decibelsToGain (pf ("out"));
-    const float mixTarget = pf ("mix") * 0.01f;
-    const float rampA = 1.0f - std::exp (-1.0f / (0.02f * (float) sr));
     const double agA = 1.0 - std::exp (-1.0 / (1.5 * sr));
     const double agS = 1.0 - std::exp (-1.0 / (0.3 * sr));
     float pk[2] = { 0, 0 };
@@ -615,13 +634,13 @@ void BassFixXLProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
         }
         else autoGainSm += agS * (1.0 - autoGainSm);
 
-        outSm += rampA * (outTarget - outSm);
-        mixSm += rampA * (mixTarget - mixSm);
+        const double outG = outGl.next (outTarget, glideA);
+        const double mixG = mixGl.next (mixTarget, glideA);
         for (int c = 0; c < numCh; ++c)
         {
             const double w = wet[c] * autoGainSm;
-            const double mixed = dry[c] + mixSm * (w - dry[c]);
-            const double o = (delta ? mixed - dry[c] : mixed) * outSm;
+            const double mixed = dry[c] + mixG * (w - dry[c]);
+            const double o = (delta ? mixed - dry[c] : mixed) * outG;
             data[c][i] = (float) o;
             pk[c] = std::max (pk[c], (float) std::abs (o));
         }

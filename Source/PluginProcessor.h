@@ -86,7 +86,7 @@ private:
     double fundMs = 0, lowMs = 0, envA = 0.01;
 
     // Follow / Learn
-    double refDb = 0;
+    double refDb = 0, refTime = 0;   // refTime: seconds of material in the reference so far
     bool refValid = false;
     double levelSm = 0, quickSm = 0;
     std::array<double, bxl::kNumNotes> learnSum {}, learnCnt {};
@@ -121,7 +121,8 @@ private:
     double sr = 44100;
     int lookaheadSamples = 0, blockMax = 512;
     bool lastLookahead = true;
-    float outSm = 1.0f, mixSm = 1.0f;
+    bxl::Glide outGl, mixGl, focusGl, toneGl;   // knobs that glide instead of jumping
+    bool glidesFresh = true;                    // first block after a (re)start: begin exactly on the settings
     double autoDry = 1e-9, autoWet = 1e-9, autoGainSm = 1.0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BassFixXLProcessor)

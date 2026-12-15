@@ -36,6 +36,8 @@ public:
         satBuf.setSize (2, maxBlock, false, true, true);
         current = -1;
         mixSm = 0;
+        fresh = true;
+        for (auto* r : { &driveRamp, &biasRamp, &biasOutRamp, &compRamp }) r->assign ((size_t) maxBlock + 1, 0.0);
         dcA = 1.0 - std::exp (-2.0 * bxl::kPi * 8.0 / sr);
     }
 
@@ -55,21 +57,50 @@ public:
 
         const float mixTarget = on ? mix01 : 0.0f;
         const bool needSat = mixTarget > 0.0f || mixSm > 1.0e-4f;
-        const double drive = juce::Decibels::decibelsToGain ((double) driveDb);
-        const double bias = 0.45 * warmth01;
-        const double biasOut = std::tanh (bias);
-        const double comp = 1.0 / std::sqrt (drive);
+        const double driveTarget = juce::Decibels::decibelsToGain ((double) driveDb);
+        const double biasTarget  = 0.45 * warmth01;
         const int n = numSamples;
 
         if (needSat)
         {
             for (int c = 0; c < chans; ++c) satBuf.copyFrom (c, 0, buf, c, 0, n);
 
+            // Drive and Warmth glide to a new position (no clicks when automated)
+            if (fresh || mixSm <= 1.0e-4f) { driveGl.snap (driveTarget); biasGl.snap (biasTarget); fresh = false; }
+            const bool moving = ! (driveGl.settled (driveTarget) && biasGl.settled (biasTarget));
+            const double drive = driveTarget, bias = biasTarget;
+            const double biasOut = std::tanh (bias);
+            const double comp = 1.0 / std::sqrt (drive);
+            if (moving)
+            {
+                const double coef = 1.0 - std::exp (-1.0 / (0.012 * sr));
+                for (int i = 0; i <= n; ++i)
+                {
+                    if (i > 0) { driveGl.next (driveTarget, coef); biasGl.next (biasTarget, coef); }
+                    driveRamp[(size_t) i]   = driveGl.v;
+                    biasRamp[(size_t) i]    = biasGl.v;
+                    biasOutRamp[(size_t) i] = std::tanh (biasGl.v);
+                    compRamp[(size_t) i]    = 1.0 / std::sqrt (driveGl.v);
+                }
+            }
+
             auto shape = [&] (float* d, int len, int c, int stage)
             {
                 auto& a = adaa[c][stage];
+                if (! moving)
+                {
+                    for (int i = 0; i < len; ++i)
+                        d[i] = (float) ((a.process (drive * d[i] + bias) - biasOut) * comp);
+                    return;
+                }
+                const int ratio = 1 << stage;                       // oversampled samples per sample
                 for (int i = 0; i < len; ++i)
-                    d[i] = (float) ((a.process (drive * d[i] + bias) - biasOut) * comp);
+                {
+                    const size_t k = (size_t) (i >> stage);
+                    const double t = (double) (i & (ratio - 1)) / ratio;
+                    auto at = [k, t] (const std::vector<double>& r) { return r[k] + t * (r[k + 1] - r[k]); };
+                    d[i] = (float) ((a.process (at (driveRamp) * d[i] + at (biasRamp)) - at (biasOutRamp)) * at (compRamp));
+                }
             };
 
             if (factor == 0)
@@ -141,4 +172,7 @@ private:
     double dc[2] {}, dcIn[2] {}, dcA = 0.001;
     juce::AudioBuffer<float> satBuf;
     float mixSm = 0;
+    bool fresh = true;
+    bxl::Glide driveGl, biasGl;
+    std::vector<double> driveRamp, biasRamp, biasOutRamp, compRamp;
 };

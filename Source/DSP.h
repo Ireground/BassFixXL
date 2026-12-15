@@ -335,4 +335,23 @@ struct AdaaTanh
     }
 };
 
+//==============================================================================
+// Two-pole glide for controls: starts and ends softly, so a knob that jumps (or is
+// automated) never clicks. Lands exactly on the target, so a still knob costs nothing
+// and changes nothing.
+struct Glide
+{
+    double v = 0, mid = 0;
+    void   snap (double target)               { v = mid = target; }
+    bool   settled (double target) const      { return v == target && mid == target; }
+    inline double next (double target, double coef)
+    {
+        mid += coef * (target - mid);
+        v   += coef * (mid - v);
+        const double eps = 1.0e-7 * (1.0 + std::abs (target));
+        if (std::abs (target - v) < eps && std::abs (target - mid) < eps) snap (target);
+        return v;
+    }
+};
+
 } // namespace bxl
